@@ -572,17 +572,31 @@ function verifyNoGitOperation(repoPath) {
     }
 }
 
+function getBranchUpstream(repoPath, branch) {
+    const [upstream, remote, remoteRef] = runGitCommand([
+        'for-each-ref', '--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)',
+        '--', `refs/heads/${branch}`
+    ], repoPath).split('\t');
+    return upstream && remote && remoteRef ? { upstream, remote, remoteRef } : null;
+}
+
+function fetchUpstreamComparison(repoPath, head, { upstream, remote, remoteRef }) {
+    if (remote !== '.') runGitCommand(['fetch', '--no-recurse-submodules', '--', remote, remoteRef], repoPath);
+    const target = runGitCommand(['rev-parse', '--verify', '--end-of-options', `${upstream}^{commit}`], repoPath);
+    const [ahead, behind] = runGitCommand([
+        'rev-list', '--left-right', '--count', `${head}...${target}`
+    ], repoPath).split(/\s+/).map(Number);
+    return { target, ahead, behind };
+}
+
 function pullRepository(entry, { force }) {
     const { repoName, repoPath, childPaths } = entry;
     verifyNoGitOperation(repoPath);
     const branch = runGitCommand(['branch', '--show-current'], repoPath);
     if (!branch) throw new Error('HEAD is detached. Check out a branch before pulling.');
     const head = runGitCommand(['rev-parse', '--verify', 'HEAD'], repoPath);
-    const branchRef = `refs/heads/${branch}`;
-    const [upstream, remote, remoteRef] = runGitCommand([
-        'for-each-ref', '--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)', '--', branchRef
-    ], repoPath).split('\t');
-    if (!upstream || !remote || !remoteRef) {
+    const tracking = getBranchUpstream(repoPath, branch);
+    if (!tracking) {
         throw new Error(`Branch ${JSON.stringify(branch)} has no upstream. Set a tracking branch before pulling.`);
     }
     validateChildPathOwnership(entry, head);
@@ -591,12 +605,8 @@ function pullRepository(entry, { force }) {
         if (dirty) throw new Error(`Uncommitted changes. Commit or stash them before pulling.\n${dirty}`);
     }
 
-    console.log(`[PULL] ${repoName} (${branch}) <- ${upstream}`);
-    if (remote !== '.') runGitCommand(['fetch', '--no-recurse-submodules', '--', remote, remoteRef], repoPath);
-    const target = runGitCommand(['rev-parse', '--verify', '--end-of-options', `${upstream}^{commit}`], repoPath);
-    const [ahead, behind] = runGitCommand([
-        'rev-list', '--left-right', '--count', `${head}...${target}`
-    ], repoPath).split(/\s+/).map(Number);
+    console.log(`[PULL] ${repoName} (${branch}) <- ${tracking.upstream}`);
+    const { target, ahead, behind } = fetchUpstreamComparison(repoPath, head, tracking);
     if (ahead && behind) {
         throw new Error(`Branch ${JSON.stringify(branch)} and its upstream have diverged (${ahead} ahead, ${behind} behind).`);
     }
@@ -671,77 +681,88 @@ function resetWorkspace(workspace = null, options = {}) {
     });
 }
 
-function statusWorkspace(workspace = null, currentDir = process.cwd()) {
+function describeUpstream(repoPath, branch) {
+    if (!branch) return 'N/A (detached HEAD)';
+    const tracking = getBranchUpstream(repoPath, branch);
+    if (!tracking) return 'N/A (no upstream)';
+
+    const { ahead, behind } = fetchUpstreamComparison(repoPath, `refs/heads/${branch}`, tracking);
+    const name = tracking.upstream.replace(/^refs\/remotes\//, '');
+    let status = 'up to date';
+    if (ahead && behind) status = `diverged (ahead ${ahead}, behind ${behind})`;
+    else if (behind) status = `behind ${behind}`;
+    else if (ahead) status = `ahead ${ahead}`;
+    return `${name} ${status}`;
+}
+
+function statusWorkspace(workspace = null, currentDir = process.cwd(), { fetch = false } = {}) {
+    let entries;
     if (workspace) {
         console.log(`Checking status against environment: ${workspace.name}\n`);
-        const repoEntries = resolveWorkspaceRepoEntries(workspace);
-        let allMatching = true;
-        for (const { repoName, config, repoPath } of repoEntries) {
-            if (!fs.existsSync(repoPath)) {
-                console.log(`${repoName.padEnd(20)} [MISSING]  Not cloned yet`);
-                allMatching = false;
-                continue;
-            }
-            try {
-                const headCommit = runGitCommand(['rev-parse', 'HEAD'], repoPath);
-                let branch = '';
-                try {
-                    branch = runGitCommand(['branch', '--show-current'], repoPath);
-                } catch(e) {}
-                
-                const dirty = getRealDirtyStatus(repoPath);
-                const statusStr = dirty.length > 0 ? '[DIRTY]' : '[CLEAN]';
-                if (dirty.length > 0) {
-                    allMatching = false;
-                }
-                
-                let branchStr = "";
-                if (config.commit) {
-                    const shortHead = headCommit.substring(0, 7);
-                    const shortExpected = config.commit.substring(0, 7);
-                    const commitMatches = headCommit.startsWith(config.commit);
-                    branchStr = commitMatches ? `Commit: ${shortHead}` : `Commit: ${shortHead} (Expected: ${shortExpected})`;
-                    if (!commitMatches) {
-                        allMatching = false;
-                    }
-                } else {
-                    const expected = config.branch;
-                    const branchMatches = branch === expected;
-                    branchStr = branchMatches ? `Branch: ${branch}` : `Branch: ${branch || 'Detached'} (Expected: ${expected})`;
-                    if (!branchMatches) {
-                        allMatching = false;
-                    }
-                }
-                
-                console.log(`${repoName.padEnd(20)} ${statusStr.padEnd(9)} ${branchStr}`);
-            } catch (err) {
-                console.log(`${repoName.padEnd(20)} [ERROR]    Failed to check git status`);
-                allMatching = false;
-            }
-        }
-        return allMatching;
+        entries = resolveWorkspaceRepoEntries(workspace);
     } else {
-        console.log(`Scanning current directory for Git repositories...\n`);
+        console.log('Scanning current directory for Git repositories...\n');
+        entries = findGitRepositories(currentDir).map(repoPath => ({
+            repoPath, repoName: path.relative(currentDir, repoPath) || path.basename(currentDir)
+        }));
+    }
 
-        const checkAndPrint = (repoPath, displayName) => {
-            if (fs.existsSync(path.join(repoPath, '.git'))) {
-                try {
-                    const branch = runGitCommand(['branch', '--show-current'], repoPath);
-                    const dirty = getRealDirtyStatus(repoPath);
-                    const statusStr = dirty.length > 0 ? '[DIRTY]' : '[CLEAN]';
-                    console.log(`${displayName.padEnd(20)} ${statusStr.padEnd(9)} Branch: ${branch}`);
-                } catch (err) {
-                    console.log(`${displayName.padEnd(20)} [ERROR]    Failed to check git status`);
-                }
+    let allMatching = true;
+    for (const entry of entries) {
+        const { repoName, repoPath, config } = entry;
+        let line = repoName.padEnd(20);
+        if (!fs.existsSync(repoPath)) {
+            console.log(`${line} [MISSING]  Not cloned yet`);
+            allMatching = false;
+            continue;
+        }
+        try {
+            validateRepositoryRoot(entry);
+            const branch = runGitCommand(['branch', '--show-current'], repoPath);
+            const dirty = getRealDirtyStatus(repoPath);
+            line += ` ${(dirty ? '[DIRTY]' : '[CLEAN]').padEnd(9)}`;
+            if (config) {
+                const head = runGitCommand(['rev-parse', '--verify', 'HEAD'], repoPath);
+                const expected = config.commit || config.branch;
+                const matches = config.commit ? head.startsWith(config.commit) : branch === expected;
+                line += config.commit ? ` Commit: ${head.slice(0, 7)}` : ` Branch: ${branch || 'Detached'}`;
+                if (!matches) line += ` (Expected: ${config.commit ? expected.slice(0, 7) : expected})`;
+                if (dirty || !matches) allMatching = false;
+            } else {
+                line += ` Branch: ${branch || 'Detached'}`;
             }
-        };
+            if (fetch) {
+                line += '  Upstream: ';
+                line += describeUpstream(repoPath, branch);
+            }
+        } catch (err) {
+            line += ` [ERROR] ${err.message}`;
+            allMatching = false;
+        }
+        console.log(line);
+    }
+    // A plain directory scan is informational. Environment and fetch checks report failures.
+    return allMatching || (!workspace && !fetch);
+}
 
-        for (const repoPath of findGitRepositories(currentDir)) {
-            const relativePath = path.relative(currentDir, repoPath);
-            const displayName = relativePath || path.basename(currentDir);
-            checkAndPrint(repoPath, displayName);
+function getWorkspaceLocalHeads(workspace) {
+    const heads = new Map();
+    for (const entry of resolveWorkspaceRepoEntries(workspace)) {
+        const { repoName, repoPath } = entry;
+        if (!fs.existsSync(path.join(repoPath, '.git'))) {
+            heads.set(repoName, 'Not cloned');
+            continue;
+        }
+        try {
+            validateRepositoryRoot(entry);
+            const branch = runGitCommand(['branch', '--show-current'], repoPath) || 'Detached';
+            const commit = runGitCommand(['log', '-1', '--no-show-signature', '--format=%h  %cs  %s', 'HEAD', '--'], repoPath);
+            heads.set(repoName, `${branch}  ${commit}`);
+        } catch (err) {
+            heads.set(repoName, 'Unavailable (no readable local commit)');
         }
     }
+    return heads;
 }
 
 function printSwitchSummary(workspace) {
@@ -780,5 +801,6 @@ module.exports = {
     pullWorkspace,
     resetWorkspace,
     statusWorkspace,
+    getWorkspaceLocalHeads,
     printSwitchSummary
 };

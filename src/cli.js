@@ -1,7 +1,10 @@
 const { Command } = require('commander');
 const { version } = require('../package.json');
 const { loadConfig, getResolvedWorkspace, listConfigs } = require('./config');
-const { checkDirty, checkoutWorkspace, pullWorkspace, resetWorkspace, statusWorkspace, printSwitchSummary } = require('./git');
+const {
+    checkDirty, checkoutWorkspace, pullWorkspace, resetWorkspace,
+    statusWorkspace, getWorkspaceLocalHeads, printSwitchSummary
+} = require('./git');
 const path = require('path');
 const fs = require('fs');
 
@@ -112,22 +115,19 @@ function run(argv) {
     program.command('status')
         .description('Check git status for all repositories in the current workspace')
         .option('-e, --env <env>', 'Specify environment to check against')
+        .option('--fetch', 'Fetch the upstream of each current branch and report incoming and outgoing commits')
         .action((options) => {
+            let workspace = null;
             if (options.env) {
                 const configResult = loadConfig(options.env);
                 if (!configResult) {
                     console.error(`Error: Configuration for '${options.env}' not found.`);
                     process.exit(1);
                 }
-                const workspace = getResolvedWorkspace(configResult);
+                workspace = getResolvedWorkspace(configResult);
                 adjustWorkspaceRoot(workspace);
-                const isMatching = statusWorkspace(workspace);
-                if (!isMatching) {
-                    process.exitCode = 1;
-                }
-            } else {
-                statusWorkspace(null);
             }
+            if (!statusWorkspace(workspace, process.cwd(), options)) process.exitCode = 1;
         });
 
     program.command('list [namespace]')
@@ -149,8 +149,9 @@ function run(argv) {
         });
 
     program.command('show <env>')
-        .description('Show resolved configuration and branch details for an environment')
-        .action((env) => {
+        .description('Show the clone URL, target branch and path for each configured repository')
+        .option('--detail', 'Include the local HEAD and any configured commit pin')
+        .action((env, options) => {
             const configResult = loadConfig(env);
             if (!configResult) {
                 console.error(`Error: Configuration for '${env}' not found.`);
@@ -161,15 +162,17 @@ function run(argv) {
             console.log(`Environment: ${workspace.name}`);
             console.log(`Root: ${workspace.workspaceRoot}`);
             console.log('\nRepositories:');
+            const localHeads = options.detail ? getWorkspaceLocalHeads(workspace) : null;
             for (const [repoName, config] of Object.entries(workspace.repos)) {
-                const pathStr = config.path || repoName;
-                if (config.commit) {
-                    const shortCommit = config.commit.substring(0, 7);
-                    const branchRef = config.branch ? ` (base: ${config.branch})` : '';
-                    console.log(`  - ${repoName.padEnd(20)} => Commit: ${shortCommit}${branchRef} Path: ${pathStr}`);
-                } else {
-                    const branch = config.branch || 'N/A';
-                    console.log(`  - ${repoName.padEnd(20)} => Branch: ${branch.padEnd(30)} Path: ${pathStr}`);
+                console.log(`  ${repoName}`);
+                // Shared clone lists should omit credentials embedded in HTTP URLs.
+                const url = config.url && config.url.replace(/^(https?:\/\/)[^/?#]*@/i, '$1');
+                console.log(`    URL:        ${url || '(not configured)'}`);
+                console.log(`    Branch:     ${config.branch || '(not configured)'}`);
+                console.log(`    Path:       ${config.path || repoName}`);
+                if (localHeads) {
+                    if (config.commit) console.log(`    Pinned:     ${config.commit}`);
+                    console.log(`    Local HEAD: ${localHeads.get(repoName)}`);
                 }
             }
         });

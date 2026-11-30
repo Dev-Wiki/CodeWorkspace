@@ -10,6 +10,7 @@ CodeWorkspace 是一款轻量级、配置驱动的多仓库 (Multi-Repo) 工作�
 - **失败补偿**：多仓切换中任一仓库失败时，引擎逆序移除本次新克隆并恢复已有仓库原先的分支或游离 HEAD，同时输出包含失败仓库和逐项补偿结果的 JSON 报告。
 - **自动层级拉取**：原生支持无限级深度的子目录嵌套与自定义 Hook (如 `git lfs pull`, `unzip`)。
 - **批量维护**支持用 `pull` 更新各仓库的当前分支，用 `reset --hard` 将各仓库的本地改动还原到各自的 `HEAD`。
+- **克隆清单与更新检查**可用 `show` 分享各仓库的克隆信息，用 `status --fetch` 查看各仓库当前分支与上游的提交差异。
 
 ## 安装
 
@@ -48,8 +49,11 @@ codews pull [--force] [-e <env_name>]
 # 丢弃各仓库的未提交改动，恢复到各自的 HEAD
 codews reset --hard [-e <env_name>]
 
-# 查看某个配置的具体详情（仓库、分支、映射路径等）
+# 列出每个仓库的克隆 URL、配置分支和相对存放路径，可直接发给同事
 codews show <env_name>
+
+# 附上本机实际检出的分支、短 SHA、提交日期和标题
+codews show <env_name> --detail
 
 # 递归检查当前目录下所有 Git 仓库的脏状态与当前分支（包含深层嵌套仓库）
 codews status
@@ -57,7 +61,23 @@ codews status
 # 检查当前目录是否严格符合某个环境配置（跨分支校验、缺漏校验、Hash比对）
 codews status -e <env_name>
 # 完全匹配时退出码为 0；缺仓、脏仓、版本不匹配或状态读取失败时退出码为 1
+
+# 获取各仓库当前分支的上游提交，查看更新情况
+codews status --fetch
+codews status --fetch -e <env_name>
 ```
+
+`show` 从继承合并后的环境配置读取 URL 和分支，尚未克隆的仓库也会列出。HTTP(S) 地址会省略内嵌的认证信息。
+`--detail` 在 `Local HEAD` 行显示本机实际版本，全程离线。配置锁定了提交时，`Pinned` 单独显示配置值。
+
+`status` 默认只检查本机。加上 `--fetch` 后，每行的 `Upstream` 显示当前分支跟踪的上游和比较结果。
+例如，`[DIRTY]  Branch: main  Upstream: origin/main behind 3` 表示本地有未提交改动，上游还有 3 个提交可拉取。
+其他结果包括 `up to date`、`ahead N` 和 `diverged (ahead N, behind M)`。
+fetch 会刷新 Git 的上游记录，工作区文件、暂存内容和当前检出的版本都保持原样。
+
+`-e` 选定要检查的仓库，同时校验环境配置。即使当前分支与配置分支不同，`Upstream` 仍对应当前分支。
+游离 HEAD 或未配置上游时显示 `N/A` 和原因。某个仓库的查询失败会显示 `[ERROR]`，继续检查其余仓库，最终返回退出码 `1`。
+领先、落后或分叉仅供参考。需要快进更新时再运行 `codews pull`。
 
 `--force` 清理失败时会中止切换，并显示失败的仓库、具体操作和 Git 原始错误。
 若提示文件无法删除，可先关闭占用该仓库文件的 IDE（如 DevEco Studio）及索引进程，检查文件权限后重试。
