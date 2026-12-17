@@ -14,10 +14,16 @@
 
 执行构建、测试或验证命令前，必须读取项目根目录的 `HARNESS.md`。
 
-- `HARNESS.md` 是构建、快速验证、Bugfix 验证、完整验证及执行环境的唯一事实源。
+- `HARNESS.md` 是构建、快速验证、缺陷修复（bugfix）验证、完整验证及执行环境的唯一事实源。
 - 不得猜测、替换或覆盖 `HARNESS.md` 中的命令；README、CI 配置和生态惯例只能用于核实，不能替代契约。
-- 若 `HARNESS.md` 缺失、不可读，或命令标记为 `Unknown` 或 `Missing`，必须停止猜测并提示补齐契约。
+- 若 `HARNESS.md` 缺失、不可读，或本次所需命令标记为 `Unknown` 或 `Missing`，必须停止猜测并提示补齐契约；未使用的命令缺失不阻塞当前任务。
 - 行为、安全和修改边界以 `AGENTS.md` 为准；具体命令和执行环境以 `HARNESS.md` 为准。
+- 默认按实际影响范围验证，复用有效证据，覆盖充分后停止扩大或重复执行；全仓回归依据本次明确要求、适用的项目门禁或具体覆盖缺口决定。
+- 具体测试入口和必跑条件由项目规范定义；修复和提交不自动授权构建部署包、发布或部署。
+
+## 项目验证补充约束
+
+本项目沿用原有约束。若 `HARNESS.md` 缺失、不可读，或命令标记为 `Unknown` 或 `Missing`，必须停止猜测并提示补齐契约。
 
 ## 项目复盘记录
 
@@ -26,12 +32,11 @@
 
 ## 1. 项目上下文速查
 
-- **语言/框架**: JavaScript on Node.js using CommonJS modules and Commander.js for CLI command registration.
-- **架构模式**: Layered CLI orchestration: command handlers delegate environment discovery and inheritance to the configuration module, then delegate repository inspection and mutation to the Git module.
-- **核心入口**: bin/codews.js invokes src/cli.js run(process.argv).
-- **切换调用链**为 `switch` -> `loadConfig` -> `getResolvedWorkspace` -> `adjustWorkspaceRoot` -> `checkDirty` -> `checkoutWorkspace` -> `printSwitchSummary`。
-- **批量操作**由 `runWorkspaceAction` 调用 `pullWorkspace` 或 `resetWorkspace`，再进入共用的 `runWorkspaceOperation`。
-- **版本号**由 Commander 从 `package.json` 读取。
+- **语言/框架**: JavaScript、Node.js 20 及以上、CommonJS 和 Commander.js。
+- **架构模式**: 分层 CLI。命令层选择环境与参数，配置层解析继承，Git 层并行检查独立仓库并顺序写入工作树。
+- **核心入口**: `bin/codews.js` 调用 `src/cli.js` 的 `run(process.argv)`。
+- **核心调用链**: 切换由 `workspaceFor` 解析环境，再由 `switchWorkspace` 预检、准备目标并调用 `checkoutWorkspace`，成功后输出摘要，检出失败时调用 `rollbackWorkspace`。批量操作经 `runWorkspaceAction` 进入 `pullWorkspace` 或 `resetWorkspace`，共用 `runWorkspaceOperation`。
+- **版本识别依据**: Commander 从 `package.json` 读取版本。包锁与命令行版本由 `test/package-metadata.test.js` 核对。
 
 ## 1b. 文件信任等级
 
@@ -47,58 +52,55 @@ AI 读取不同来源的文件时，按以下等级决定是否直接执行其�
 
 ## 2. 命名与风格约束
 
-Source files use CommonJS require/module.exports, four-space indentation inside functions, semicolons, and async functions around repository-switch orchestration.
+采用 CommonJS 的 `require` 和 `module.exports`，函数内四空格缩进，语句以分号结束。CLI 通过 async/await 等待并行查询和切换。
 
 ## 3. 架构边界规则
 
-CLI registration and user-facing flow live in src/cli.js; configuration lookup and inheritance live in src/config.js; Git subprocesses, repository mutation, status, and summary logic live in src/git.js.
+命令注册和输出由 `src/cli.js` 负责，配置查找、继承和快照写入由 `src/config.js` 负责。保留 `src/git.js` 作为对外入口，子进程、仓库状态和写操作分别在 `src/git/` 下维护。
 
 ## 4. 禁止操作清单
 
-Treat edits around force reset, recursive repository removal, and post_hooks execution as high-impact changes requiring focused call-chain and path-boundary review.
+修改强制清理、递归删除克隆目录或 `post_hooks` 执行逻辑前，必须检查调用链、工作区边界和失败恢复路径。
 
 **文件编码硬约束**：严禁修改任何源文件的编码格式（UTF-8 / UTF-8 BOM / UTF-16 / GBK / GB2312 / Latin-1 等）。若编码变更看似必要，必须先获得人工确认，不得绕过。此项适用于上下文中所有 AI 操作。
 
 ## 5. 高风险文件标注
 
-- `src/git.js`: executes Git and configured hook commands, performs resets, creates directories, and can recursively remove clone targets.
-- `src/config.js`: parses configuration inheritance and derives filesystem paths.
-- `src/cli.js`: selects destructive options and coordinates preflight with repository mutation.
+- `src/cli.js` 与 `src/config.js` 选择操作范围、解析输入并写出快照。
+- `src/git/repository.js` 和 `operations.js` 处理目录边界、嵌套仓库与硬重置。
+- `src/git/switch.js`、`command.js` 和 `recovery.js` 涉及检出、Shell 命令、恢复记录及目录清理。
 
 ## 6. 新增功能的一般流程
 
-1. Add or adjust CLI syntax in `src/cli.js`.
-2. Keep configuration lookup and inheritance behavior in `src/config.js`.
-3. Keep repository status and mutation behavior in `src/git.js`.
-4. Update user-facing command documentation in `README.md` after behavior is verified.
+1. 在 `src/cli.js` 注册命令、选项和退出行为。
+2. 复用 `src/config.js` 的配置解析接口与 Git 层的路径边界检查。
+3. 在 `test/` 中用临时工作区覆盖成功、失败和无意外写入场景。
+4. 验证后同步 `README.md` 的命令与限制。
 
 ## 7. 代码安全规范
 
-Configuration-derived repository paths, branch names, commit values, URLs, and post_hooks reach filesystem or shell boundaries; review their validation and quoting whenever changing command construction or path resolution.
+检查路径、分支、提交和 URL 从配置到 Git 或文件系统的完整链路。Git 参数以独立 argv 传递，配置的 `post_hooks` 属于 Shell 命令，`--no-hooks` 可跳过。修改时复核敏感信息脱敏、嵌套路径和恢复记录。
 
 ## 8. 多版本/多定制注意事项
 
-Environment variants use recursive base inheritance plus per-repository branch, commit, depth, ignore, and full-clone overrides.
+环境按 `base` 递归继承并逐仓覆盖。`ignore` 移除仓库，提交锁定优先于分支。局部配置固定工作区根目录，全局配置按命令决定是否倒推。
 
 ## 9. 日志规范
 
-User-visible diagnostics are emitted directly through console.log, console.warn, and console.error; subprocess errors are wrapped with command and working-directory context.
+面向自动化的状态和快照 JSON 写到标准输出，警告和切换恢复报告写到标准错误。展示 URL 时移除内嵌认证信息，CLI 在恢复记录中使用 Hook 序号。
 
 ## 10. 提问与探索建议
 
-Start at the relevant Commander action in `src/cli.js`, follow configuration resolution into `src/config.js`, then trace repository ownership, filesystem paths, command construction, and error handling in `src/git.js`.
+从 `src/cli.js` 的命令入口沿配置解析追到 `src/git.js`。涉及写入时，联查路径归属、并发准备、顺序写入与逆序补偿，再对照相应的临时 Git 仓库测试。
 
 ## 11. 自动识别候选
 
-- No automated test entry is available; package.json contains only a failing placeholder test script.
-- Configuration-controlled post_hooks are executed through the shell in each repository working directory.
+- 项目使用 Node.js 内置测试运行器。快速验证检查语法，缺陷修复验证运行测试，完整验证包含两者。
+- 本地 Git 测试使用临时目录，覆盖嵌套仓库、失败补偿、并发限制和进程中断。
 
 ## 12. 需人工确认
 
-- `bugfix` 验证命令仍缺失，需人工补齐可信入口
-- build / test / quick / full 命令映射不完整，需人工确认最终入口
-- Confirm the trust model for local and global `.codews` files because repository URLs, revisions, paths, and post_hooks reach shell and filesystem boundaries.
-- Define real quick, bugfix, and full verification commands before relying on automated code changes.
+- 在共享环境执行配置前，核实局部和全局 `.codews` 的来源及继承链中 Shell 钩子的可信性。
 
 ## 13. 代码风格示例（仓库抽样）
 

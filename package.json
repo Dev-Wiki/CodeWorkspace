@@ -1,16 +1,18 @@
 {
   "name": "codews-cli",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "A configuration-driven multi-repo workspace manager.",
-  "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
   "bin": {
     "codews": "./bin/codews.js"
   },
   "scripts": {
     "test": "npm run harness:test",
-    "harness:quick": "node --check src/config.js && node --check src/git.js && node --check src/cli.js",
+    "harness:quick": "node --check src/config.js && node --check src/git.js && node --check src/cli.js && node --check src/git/command.js && node --check src/git/operations.js && node --check src/git/parallel.js && node --check src/git/query.js && node --check src/git/recovery.js && node --check src/git/repository.js && node --check src/git/switch.js",
     "harness:test": "node --test",
-    "harness:bugfix": "node --test test/config.test.js",
+    "harness:bugfix": "npm run harness:test",
     "harness:full": "npm run harness:quick && npm run harness:test"
   },
   "repository": {

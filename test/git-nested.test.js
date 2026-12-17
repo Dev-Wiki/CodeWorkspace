@@ -84,7 +84,7 @@ test('missing configured child remains eligible for cloning', async (t) => {
     assert.equal(await checkDirty(workspace, { force: true }), true);
     // Only clone the missing child; the parent has no configured remote.
     await checkoutWorkspace({ ...workspace, repos: { Child: workspace.repos.Child } });
-    assert.equal(git(child, 'rev-parse', '--show-toplevel'), child);
+    assert.equal(path.normalize(git(child, 'rev-parse', '--show-toplevel')), child);
 });
 
 test('force accepts a nested linked worktree with a .git file', async (t) => {
@@ -96,7 +96,7 @@ test('force accepts a nested linked worktree with a .git file', async (t) => {
     fs.writeFileSync(path.join(child, 'tracked.txt'), 'modified');
     assert.equal(await checkDirty(workspace, { force: true }), true);
     assert.equal(fs.readFileSync(path.join(child, 'tracked.txt'), 'utf8'), 'original\n');
-    assert.equal(git(parent, 'rev-parse', '--show-toplevel'), parent);
+    assert.equal(path.normalize(git(parent, 'rev-parse', '--show-toplevel')), parent);
 });
 
 test('force accepts a configured submodule and cleans it separately', async (t) => {
@@ -138,7 +138,7 @@ test('root validation accepts a symlink alias to a worktree inside the workspace
     }
     workspace.repos.Child.path = 'Alias';
     assert.equal(await checkDirty(workspace, { force: true }), true);
-    assert.equal(git(child, 'rev-parse', '--show-toplevel'), fs.realpathSync(child));
+    assert.equal(path.normalize(git(child, 'rev-parse', '--show-toplevel')), fs.realpathSync(child));
     assert.equal(fs.existsSync(path.join(parent, '.git')), true);
 });
 

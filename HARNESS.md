@@ -4,22 +4,22 @@
 它定义可执行命令、运行条件和验证边界，不替代 `AGENTS.md` 中的行为、安全与修改约束。
 
 ## 项目类型
-Node.js CommonJS command-line application
+Node.js CommonJS 多仓库命令行工具
 
 ## 编译与启动问题排查
-- **WorkingDirectory**: repository root
-- **RecommendedTerminal**: PowerShell（Windows）或项目兼容 shell
-- **CanRunBuildHere**: unknown
-- **BuildCommand**: N/A
-- **Reason**: 项目无独立编译或打包步骤
+- **WorkingDirectory**（工作目录）：仓库根目录
+- **RecommendedTerminal**（建议终端）：PowerShell（Windows）或项目兼容 shell
+- **CanRunBuildHere**（当前环境能否构建）：unknown
+- **BuildCommand**（构建命令）：N/A
+- **Reason**（原因）：项目无独立编译或打包步骤
 
 ## 自动识别构建命令候选
 
 - **build**: `N/A`
-- **test**: `Unknown`
-- **quick**: `Unknown`
-- **bugfix**: `Unknown`
-- **full**: `Unknown`
+- **test**: `npm run harness:test`
+- **quick**: `npm run harness:quick`
+- **bugfix**: `npm run harness:bugfix`
+- **full**: `npm run harness:full`
 
 ## 已确认命令（人工维护）
 
@@ -34,15 +34,19 @@ Node.js CommonJS command-line application
 复杂项目可为同一 Purpose 维护多条已确认记录。每条记录使用 `Purpose / Command / WorkingDirectory / Platform / Variant / Preconditions / DeviceRequirement / Shell / Environment / Evidence / Status`；简单项目继续使用上面的单值字段。
 
 ## 高风险目录
-- `src/`: contains configuration parsing, filesystem path derivation, subprocess invocation, and destructive workspace operations
+- `src/` 包含配置读取、路径推断和命令参数处理。
+- `src/git/` 涉及 Git 子进程、工作树写入、目录清理和恢复。
 
 ## 禁改区域
-- bin: generated build outputs
-- .git: version control metadata
+- bin: 构建产物
+
+## 版本控制元数据保护
+
+`.git/` 属于禁改区域，禁止直接编辑版本控制元数据。
 
 ## 自动识别候选
-- No automated test entry is available; package.json contains only a failing placeholder test script.
-- Configuration-controlled post_hooks are executed through the shell in each repository working directory.
+- 项目使用 Node.js 内置测试运行器。快速验证检查语法，缺陷修复验证运行测试，完整验证包含两者。
+- 本地 Git 测试使用临时目录，覆盖嵌套仓库、失败补偿、并发限制和进程中断。
 
 ## 需人工确认
-- Confirm the trust model for local and global `.codews` files because repository URLs, revisions, paths, and post_hooks reach shell and filesystem boundaries.
+- 在共享环境执行配置前，核实局部和全局 `.codews` 的来源及继承链中 Shell 钩子的可信性。

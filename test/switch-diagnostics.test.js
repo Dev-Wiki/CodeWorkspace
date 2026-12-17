@@ -14,10 +14,16 @@ function runSwitch(t, options, failure, status = '') {
     // regression is portable and does not depend on Windows file locking.
     return spawnSync(process.execPath, ['-e', `
         const childProcess = require('child_process');
+        let cleaned = false;
+        const head = 'a'.repeat(40);
         childProcess.execSync = () => { throw new Error('outside repository'); };
         childProcess.execFileSync = (file, args) => {
             console.log('GIT ' + args.join(' '));
-            if (args[0] === ${JSON.stringify(failure)}) {
+            if (args[0] === 'clean') cleaned = true;
+            // Force checks status before writing too. Inject the failure in
+            // the verification step so this still exercises its diagnostic.
+            if (args[0] === ${JSON.stringify(failure)}
+                && (args[0] !== 'status' || !${options.includes('--force')} || cleaned)) {
                 const error = new Error('Git failed');
                 error.stderr = args[0] === 'clean'
                     ? 'warning: failed to remove .idea/.deveco/cxx/.cache/clangd/wecode-cpp.db: Invalid argument'
@@ -27,7 +33,12 @@ function runSwitch(t, options, failure, status = '') {
             if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
                 return ${JSON.stringify(path.join(workspaceRoot, 'Repo'))};
             }
-            return args[0] === 'status' ? ${JSON.stringify(status)} : '';
+            if (args[0] === 'rev-parse') return head;
+            if (args[0] === 'branch') return 'main';
+            if (args[0] === 'status') {
+                return '# branch.oid ' + head + '\\0# branch.head main\\0' + ${JSON.stringify(status)};
+            }
+            return '';
         };
         const config = require('./src/config');
         config.loadConfig = () => ({});
@@ -36,7 +47,10 @@ function runSwitch(t, options, failure, status = '') {
             repos: { Repo: { path: 'Repo', branch: 'main' } }
         });
         require('./src/cli').run(['node', 'codews', 'switch', 'fixture', ...${JSON.stringify(options)}]);
-    `], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
+    `], {
+        cwd: path.resolve(__dirname, '..'), encoding: 'utf8',
+        env: { ...process.env, HOME: workspaceRoot, USERPROFILE: workspaceRoot }
+    });
 }
 
 function assertSwitchAborted(result) {

@@ -6,15 +6,16 @@ CodeWorkspace 是一款轻量级、配置驱动的多仓库 (Multi-Repo) 工作�
 
 - **配置驱动**：告别难以维护的、硬编码的 Shell 脚本，所有分支配置使用标准 JSON 声明。
 - **动态继承 (Dev Fork)**：利用 Base 继承机制，只需几行 JSON 即可派生出局部的 Bugfix 环境，未修改的仓库自动继承基线分支。
-- **安全拦截 (防撕裂)**：在执行并发检出前，强制执行 Git 脏状态（Dirty Check）前置校验。引擎具备智能嵌套识别能力，自动豁免内嵌子仓库，并在发现真实的未提交代码时自动阻断操作，绝不污染工作区。
-- **失败补偿**：多仓切换中任一仓库失败时，引擎逆序移除本次新克隆并恢复已有仓库原先的分支或游离 HEAD，同时输出包含失败仓库和逐项补偿结果的 JSON 报告。
+- **切换前检查**：`validate` 校验配置，`switch --dry-run` 预览目标版本、清理范围和 Hook 数量。普通切换遇到未提交改动会中止。
+- **失败补偿**：切换失败时逆序恢复可以安全还原的仓库，保留需人工处理的现场。进程中断后可用 `recover` 查看记录。
+- **版本复现**：用 `snapshot` 导出各仓库当前的完整提交号，用 `diff` 比较继承合并后的环境。
 - **自动层级拉取**：原生支持无限级深度的子目录嵌套与自定义 Hook (如 `git lfs pull`, `unzip`)。
 - **批量维护**支持用 `pull` 更新各仓库的当前分支，用 `reset --hard` 将各仓库的本地改动还原到各自的 `HEAD`。
 - **克隆清单与更新检查**可用 `show` 分享各仓库的克隆信息，用 `status --fetch` 查看各仓库当前分支与上游的提交差异。
 
 ## 安装
 
-由于本工具极度轻量且无冗余依赖，你可以直接通过原生 npm 从 GitHub 全局静默安装：
+需要 Node.js 20 或更新版本、npm 和 Git。先确认终端可以访问项目使用的 Git 远端。
 
 ```bash
 # 方案一：通过 HTTPS 源码压缩包直装（推荐，避开 SSH 鉴权拦截）
@@ -26,22 +27,26 @@ cd CodeWorkspace
 npm install -g .
 ```
 
-执行完毕后，`codews` 命令将被自动注册到操作系统的全局环境变量中，开箱即用。
+安装后用 `codews --version` 查看版本。源码版本见 [package.json](package.json)。
 
 ## 指令速查
 
 ```bash
 # 列出当前上下文中所有可用的环境配置
-codews list
+codews list [namespace]
+
+# 离线检查与预览
+codews validate <env_name> [--json]
+codews switch <env_name> --dry-run [--stash | --force] [--no-hooks] [--json]
 
 # 切换工作区到指定的配置
-codews switch <env_name> [--stash] [--force] [--full]
-# --stash: 遇到未提交的代码自动静默执行 git stash
-# --force: 执行 git reset --hard 和 git clean -xdf，丢弃已跟踪文件的修改并删除未跟踪及被忽略的文件
-# --full: 全局覆写深度，强制所有仓库（无视 JSON 配置）走 depth=0 全量深克隆
-# *注：切换成功后，会自动输出各仓库的当前分支、最新 Commit Hash 及提交消息概览。*
-# *注：切换失败后，会自动补偿已触及的 Git 工作区并输出 Switch recovery report。*
-# *post_hooks 已执行命令会列入报告；其仓库外副作用无法由通用引擎自动逆转。*
+codews switch <env_name> [--stash | --force] [--full | --targeted] [--no-hooks]
+
+# 导出版本、比较环境与处理上次中断
+codews snapshot [name] [-e <env_name>]
+codews snapshot [-e <env_name>] -o <file>
+codews diff <from> <to> [--json]
+codews recover [--root <path>] [--apply | --acknowledge]
 
 # 原地更新多仓库的当前分支
 codews pull [--force] [-e <env_name>]
@@ -65,7 +70,55 @@ codews status -e <env_name>
 # 获取各仓库当前分支的上游提交，查看更新情况
 codews status --fetch
 codews status --fetch -e <env_name>
+codews status -e <env_name> --json --jobs 4
 ```
+
+全局选项 `-j, --jobs <n>` 控制并行检查和 fetch 的上限，可放在子命令前后。默认 4，范围 1 到 32，设为 1 即串行。适用于 `status`、`show --detail`、`snapshot`、`pull` 与 `switch` 的并行阶段。共享 Git 引用的 worktree 按组获取更新。工作树写入、Hook 和回滚仍顺序执行。
+
+### 先检查，再切换
+
+```bash
+codews validate release_master
+codews switch release_master --dry-run
+codews switch release_master --stash
+codews status -e release_master --json
+```
+
+`validate` 检查继承、字段、仓库根目录、路径冲突和本地可解析的版本。缺仓时需提供 URL。需要远端才能确认的目标会标明，离线通过并不保证网络可用或远端存在该版本。
+
+`--dry-run` 不执行 fetch、清理、stash、检出或 Hook。用与实际切换相同的参数预览，例如 `codews switch dev --force --dry-run` 会列出本地改动以及 Git 预计清理的文件。默认模式被未提交改动阻止时返回 1。
+
+- `--stash` 把本地改动和普通未跟踪文件存入各仓库的 stash。切换后由用户决定何时恢复。父仓已暂存子模块变更时请先手动处理。
+- **`--force` 会丢弃本地未提交改动并清理未跟踪及忽略文件**。清理排除根级 `.codews/` 与嵌套仓库。它和 `--stash` 互斥，已经清掉的文件无法靠切换回滚找回。
+- `--no-hooks` 跳过配置中的 `post_hooks`。只在信任配置及其继承链时启用这些 Shell 命令。该选项不控制 Git 自己的钩子。
+
+已有本地分支按实际跟踪的上游快进，领先时保留本地提交，分叉或获取失败时中止。没有上游的本地分支会提示并跳过更新。首次检出远程分支使用 `origin` 或唯一远端。锁定提交时进入游离 HEAD。
+
+### 导出与复现版本
+
+```bash
+codews snapshot stable -e release_master
+codews diff release_master stable
+codews switch stable --dry-run
+codews switch stable
+```
+
+命名快照写入工作区的 `.codews/stable.json`。省略名称时向标准输出写 JSON，或用 `-o` 指定新文件。已有文件不会被覆盖。默认递归读取当前目录，`-e` 可限定范围并保留配置中的仓库名。
+
+快照保存相对路径、可用的克隆 URL 和本机实际 HEAD 的完整提交号。它不包含本地未提交文件、分支或 Hook。没有可用 URL 时需预先准备本地仓库。跨机器使用前请确认远端能提供这些提交，分享前检查本地路径。位于工作区根目录的仓库（`path` 为 `.`）也需要提前准备好。
+
+`diff` 按仓库名比较合并后的配置，显示增删以及路径、URL、分支、提交、深度和 Hook 变化。Hook 仅显示数量，数量相同但内容不同也会标记变化。正常完成比较返回 0。
+
+### 切换失败或进程中断
+
+切换失败时查看标准错误的 `Switch recovery report`，其中包含已执行的清理、可用的 stash 提交号、Hook 序号和各仓库的逆序恢复结果。远端引用更新和 Hook 的外部副作用不会自动撤销。
+
+进程意外退出后，在原工作区根目录运行 `codews recover` 查看 JSON 记录，也可以用 `--root` 指定根目录。记录按工作区保存在当前用户的 `~/.codews/.recovery/`。存在未完成记录时，新切换会暂停。
+
+- `codews recover --apply` 尝试恢复仍能核对目录、分支和提交且没有新改动的已有仓库。中断时新建的目录保留给人工检查。
+- 如果提示 `manual-recovery-required`，先检查改动和 stash。完成手动恢复后，`codews recover --acknowledge` 只清除记录。
+
+### 查看状态与自动化
 
 `show` 从继承合并后的环境配置读取 URL 和分支，尚未克隆的仓库也会列出。HTTP(S) 地址会省略内嵌的认证信息。
 `--detail` 在 `Local HEAD` 行显示本机实际版本，全程离线。配置锁定了提交时，`Pinned` 单独显示配置值。
@@ -78,6 +131,8 @@ fetch 会刷新 Git 的上游记录，工作区文件、暂存内容和当前检
 `-e` 选定要检查的仓库，同时校验环境配置。即使当前分支与配置分支不同，`Upstream` 仍对应当前分支。
 游离 HEAD 或未配置上游时显示 `N/A` 和原因。某个仓库的查询失败会显示 `[ERROR]`，继续检查其余仓库，最终返回退出码 `1`。
 领先、落后或分叉仅供参考。需要快进更新时再运行 `codews pull`。
+
+`status --json` 输出一个包含 `environment`、`root`、`ok`、`repositories` 与扫描错误 `errors` 的对象。各仓按选择顺序返回名称、路径、实际分支、完整 HEAD 和 `dirty`。环境检查另外返回 `expected` 与版本是否匹配的 `matches`，缺仓标记 `missing`，读取失败给出 `error`。加 `--fetch` 后，`upstream` 包含上游名称、目标提交、`ahead`、`behind` 或不适用原因 `reason`。命令级错误返回 `ok: false` 和 `error`。
 
 `--force` 清理失败时会中止切换，并显示失败的仓库、具体操作和 Git 原始错误。
 若提示文件无法删除，可先关闭占用该仓库文件的 IDE（如 DevEco Studio）及索引进程，检查文件权限后重试。
@@ -124,7 +179,7 @@ D:\Code\ProjectA\
   ├── RepoX\
   └── RepoY\
 ```
-当你在 `ProjectA` 或者其任何子目录（如 `RepoX`）下执行 `codews switch release_master` 时，工具会自动向上查找到工程级配置并执行。
+在 `ProjectA` 或子目录（如 `RepoX`）下执行 `codews switch release_master` 时，工具逐级向上查找同名配置。命中局部配置后固定以该 `.codews` 所在的工程目录为根。`list` 也按就近优先列出可用环境，同名只显示实际生效的一份。
 
 ### 2. 全局（系统级）使用方式
 
@@ -147,7 +202,7 @@ codews switch ProjectA/release_v1.0
 ```
 
 **智能根目录倒推 (Smart Root Inference)**：
-当你使用全局配置时，如果你身处于某个深层子仓库（如 `D:\Code\ProjectB\RepoX\src\...`），引擎会智能调用底层 `git rev-parse` 获取当前所在的物理库顶层路径，并结合 JSON 配置中的相对路径做减法，**自动算出全局工程真正的 Workspace Root**。你再也不用繁琐地 `cd ../../../` 退回根目录再执行。
+使用全局配置执行 `switch`、`validate`、`show`、`status -e` 或 `snapshot -e` 时，会将规范化后的完整相对路径与当前 Git 根目录进行匹配。唯一匹配时倒推工作区根目录，多个候选根时中止，无匹配时使用当前目录。全局配置下的 `pull -e` 和 `reset --hard -e` 仍从工作区根目录运行。
 
 ## 配置匹配逻辑 (Matching Rule)
 
@@ -156,7 +211,7 @@ codews switch ProjectA/release_v1.0
 **答案：工具本身不猜测，全靠你主动指定。**
 
 当你执行 `codews switch <配置名>` 时，引擎的执行链路如下：
-1. **寻找配置文件**：如果你输入了 `codews switch ProjectB/release_master`，工具会直接去 `~/.codews/ProjectB/release_master.json` 读取内容。
+1. **寻找配置文件**：输入 `codews switch ProjectB/release_master` 后，若逐级查找没有命中局部配置，再读取 `~/.codews/ProjectB/release_master.json`。
 2. **读取映射表**：工具打开该 JSON，查看里面的 `"repos"` 节点。
 3. **相对路径执行**：引擎以智能推断出的根目录（或当前终端目录）为基准，去寻找或拉取 JSON 里配置的相对路径（如 `"path": "RepoX"`）。
 
@@ -178,6 +233,7 @@ codews switch ProjectA/release_v1.0
     },
     "RepoY_Nested": {
       "path": "RepoX/common/base/RepoY_Nested",
+      "url": "ssh://git@xxx/RepoY_Nested.git",
       "branch": "release_1.0",
       "commit": "a1b2c3d",
       "depth": 1,
@@ -190,9 +246,12 @@ codews switch ProjectA/release_v1.0
 ```
 **说明**：
 - `branch`：检出的分支名称。
-- `commit` (高级)：支持直接配置 `commit` Hash 值，引擎会光速检出该 Detached 节点。
-- `depth` (可选)：克隆深度，默认值为 `1`（开启浅克隆，仅拉取指定分支单层历史记录）。若需拉取完整提交历史，请配置为 `0`。
-- `post_hooks`：切换完分支后需要自动执行的 Shell 脚本指令。
+- `commit` 优先于 `branch`，可使用完整提交号或本地唯一的十六进制缩写（至少 4 位）。可复现环境建议使用完整提交号。
+- `depth` 为非负整数。普通分支默认深度 1，指定提交时默认全量。0 或 `--full` 表示全量克隆。已有仓库不会因 `--full` 自动补齐历史。
+- 同时设置 `commit` 和正数 `depth` 时，首次克隆可交互选择或用 `--targeted` 先按提交浅拉取，远端拒绝时回退到全量克隆。非交互环境默认全量。`--targeted` 与 `--full` 互斥。
+- `post_hooks` 是按顺序执行的非空 Shell 命令字符串数组。
+
+环境名支持命名空间，不接受空名称或目录回退。`base` 相对于当前 JSON 解析，需留在同一 `.codews` 内。继承完成后至少保留一个仓库。仓库路径要落在工作区内，多个配置项不能指向同一个实际目录。切换时需要分支或提交，批量维护可只配置路径。
 
 `path`、`url`、`branch` 和 `commit` 会作为独立参数传给 Git，包含空格或引号时无需额外添加 Shell 转义。`post_hooks` 明确属于 Shell 命令，仍按配置中的命令文本执行。
 
@@ -214,7 +273,7 @@ codews switch ProjectA/release_v1.0
 **优势与特性**：
 1. **自动补全后缀**：`base` 字段可以简写，引擎会自动补充 `.json`。
 2. **缺省继承**：未声明的仓库（如另外 3 个仓），引擎会自动将它们兜底检出为 `release_master` 的分支状态。
-3. **深度合并叠加**：如果在子配置只写了 `"commit": "xxx"`，它会从 Base 完美继承 `url` 和 `branch`，初次 Clone 依旧享受极速单分支下载。
+3. **按字段覆盖**：子配置只写 `commit` 时，会继承基线的 `url` 和 `branch`，最终检出锁定的提交。
 4. **一票否决**：`"ignore": true` 拥有最高优先级，会将该仓库从本次运行环境中连根拔起彻底剔除，不再耗费任何性能巡检。
 
 ---
@@ -228,3 +287,19 @@ codews switch ProjectA/release_v1.0
 ## 项目文档
 
 文档导航、维护规则与代码库审计入口见 [docs/README.md](docs/README.md)。
+
+## 编程语言
+JavaScript
+
+## 构建系统
+npm / package.json
+
+## 核心模块
+- `src/cli.js` 处理命令参数、输出格式和退出状态。
+- `src/config.js` 查找环境、解析继承、比较配置并写出快照。
+- `src/git.js` 汇集 `src/git/` 中的查询、切换、批量维护和恢复接口。
+
+## 使用说明
+- 安装：npm install -g .
+- 构建：N/A
+- 运行：codews list

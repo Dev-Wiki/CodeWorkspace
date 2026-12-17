@@ -1,173 +1,171 @@
-const { Command } = require('commander');
+const { Command, Option, InvalidArgumentError } = require('commander');
 const { version } = require('../package.json');
-const { loadConfig, getResolvedWorkspace, listConfigs } = require('./config');
+const { loadConfig, getResolvedWorkspace, listConfigs, writeSnapshot, diffWorkspaces } = require('./config');
 const {
-    checkDirty, checkoutWorkspace, pullWorkspace, resetWorkspace,
-    statusWorkspace, getWorkspaceLocalHeads, printSwitchSummary
+    adjustWorkspaceRoot, resolveWorkspaceRepoEntries, switchWorkspace, pullWorkspace, resetWorkspace,
+    statusWorkspace, getWorkspaceLocalHeads, printSwitchSummary, previewWorkspace,
+    snapshotWorkspace, recoverWorkspace, redact
 } = require('./git');
-const path = require('path');
-const fs = require('fs');
 
-const { execSync } = require('child_process');
-
-function adjustWorkspaceRoot(workspace) {
-    try {
-        const toplevel = execSync('git rev-parse --show-toplevel', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-        if (toplevel) {
-            const basename = path.basename(toplevel);
-            for (const [repoName, config] of Object.entries(workspace.repos)) {
-                const p = config.path || repoName;
-                if (p === basename || p.endsWith('/' + basename) || p.endsWith('\\' + basename)) {
-                    let root = toplevel;
-                    const parts = p.split(/[/\\]/);
-                    for (let i = 0; i < parts.length; i++) {
-                        root = path.dirname(root);
-                    }
-                    if (fs.existsSync(root)) {
-                        workspace.workspaceRoot = root;
-                    }
-                    break;
-                }
-            }
-        }
-    } catch (e) {
-        // Ignore errors if not in a git repo
-    }
+function workspaceFor(env, inferRoot = true) {
+    const configResult = loadConfig(env);
+    if (!configResult) throw new Error(`Configuration for '${env}' not found.`);
+    const workspace = getResolvedWorkspace(configResult);
+    if (inferRoot) adjustWorkspaceRoot(workspace);
+    return workspace;
 }
 
-function runWorkspaceAction(name, action, options) {
-    try {
-        let workspace = null;
-        if (options.env) {
-            const configResult = loadConfig(options.env);
-            if (!configResult) {
-                throw new Error(`Configuration for '${options.env}' not found.`);
-            }
-            workspace = getResolvedWorkspace(configResult);
-        }
-        if (action(workspace, options)) return;
-    } catch (err) {
-        console.error(`${name} failed:`, err.message);
-    }
-    process.exitCode = 1;
+async function runWorkspaceAction(action, options) {
+    const workspace = options.env === undefined ? null : workspaceFor(options.env, false);
+    if (!await action(workspace, options)) process.exitCode = 1;
 }
 
-function run(argv) {
+function printPreview(workspace, options) {
+    const items = previewWorkspace(workspace, options);
+    const blocked = options.dryRun && items.some(item => item.cleanup === 'blocked');
+    if (options.json) {
+        console.log(JSON.stringify({
+            environment: workspace.name, root: workspace.workspaceRoot, ok: !blocked, repositories: items
+        }, null, 2));
+    } else {
+        console.log(`${options.dryRun ? 'Dry run' : 'Validation'}: ${workspace.name} in ${workspace.workspaceRoot} (offline)`);
+        for (const item of items) {
+            const current = item.current ? `${item.current.branch || 'Detached'} ${item.current.head.slice(0, 10)}` : 'missing';
+            console.log(`[${item.action.toUpperCase()}] ${item.name} (${item.path}): ${current} -> ${item.target}`);
+            if (item.url) console.log(`  URL: ${item.url}  depth: ${item.strategy ?? item.depth}`);
+            if (item.needsFetch || !item.current) console.log('  Target requires remote verification.');
+            if (item.cleanup) console.log(`  Local changes: ${item.cleanup}`);
+            for (const change of item.changes || []) console.log('  ' + change);
+            for (const line of item.removals || []) console.log('  ' + line);
+            if (item.hooks) console.log(`  Post hooks: ${item.hooks}`);
+        }
+        if (!options.dryRun) console.log(`Valid configuration: ${items.length} repositories.`);
+    }
+    if (blocked) process.exitCode = 1;
+}
+
+function parseJobs(value) {
+    if (!/^[1-9]\d*$/.test(value) || Number(value) > 32) {
+        throw new InvalidArgumentError('Expected an integer from 1 to 32.');
+    }
+    return Number(value);
+}
+
+async function run(argv) {
     const program = new Command();
-    program
-        .name('codews')
+    program.name('codews')
         .description('Workspace manager for multi-repo projects')
-        .version(version);
+        .version(version)
+        .option('-j, --jobs <n>', 'Concurrent inspections and fetches (1-32)', parseJobs, 4);
 
     program.command('switch <env>')
         .description('Switch workspace to a specific environment')
-        .option('--stash', 'Auto-stash changes before switching')
-        .option('--force', 'Force reset and clean changes before switching')
-        .option('--full', 'Force full clone (depth=0) for all repositories, overriding shallow configurations')
+        .addOption(new Option('--stash', 'Auto-stash local changes').conflicts('force'))
+        .option('--force', 'Discard tracked, untracked and ignored changes before switching')
+        .addOption(new Option('--full', 'Use full clones').conflicts('targeted'))
+        .option('--targeted', 'Try shallow fetching pinned commits with positive depth')
+        .option('--no-hooks', 'Skip configured post_hooks')
+        .option('--dry-run', 'Preview changes offline without modifying the workspace')
+        .option('--json', 'Write the dry-run plan as JSON')
         .action(async (env, options) => {
-            try {
-                const configResult = loadConfig(env);
-                if (!configResult) {
-                    console.error(`Error: Configuration for '${env}' not found.`);
-                    process.exit(1);
-                }
-                const workspace = getResolvedWorkspace(configResult);
-                adjustWorkspaceRoot(workspace);
-                
-                console.log('Validating workspace status...');
-                const isClean = await checkDirty(workspace, options);
-                if (!isClean) {
-                    const reason = options.force
-                        ? 'Forced workspace cleanup failed'
-                        : options.stash
-                            ? 'Automatic stashing failed or workspace status could not be verified'
-                            : 'Workspace validation failed';
-                    console.error(`Error: ${reason}. Switch aborted. Resolve the repository errors above and retry.`);
-                    process.exit(1);
-                }
-
-                console.log(`Switching to environment: ${env}`);
-                await checkoutWorkspace(workspace, options);
-                console.log('Switch completed successfully.');
-                printSwitchSummary(workspace);
-            } catch (err) {
-                console.error('Switch failed:', err.message);
-                if (err.recoveryReport) {
-                    console.error('Switch recovery report:');
-                    console.error(JSON.stringify(err.recoveryReport, null, 2));
-                }
-                process.exit(1);
-            }
+            const workspace = workspaceFor(env);
+            if (options.dryRun) return printPreview(workspace, options);
+            if (options.json) throw new Error('switch --json requires --dry-run.');
+            const records = await switchWorkspace(workspace, { ...options, jobs: program.opts().jobs });
+            console.log('Switch completed successfully.');
+            printSwitchSummary(workspace, records);
         });
+
+    program.command('validate <env>')
+        .description('Check resolved configuration, paths and local targets offline')
+        .option('--json', 'Write validation results as JSON')
+        .action((env, options) => printPreview(workspaceFor(env), options));
 
     program.command('pull')
         .description('Fast-forward each repository on its current branch')
-        .option('-e, --env <env>', 'Use an environment configuration to select repositories')
-        .option('--force', 'Discard uncommitted changes and clean untracked and ignored files before updating')
-        .action(options => runWorkspaceAction('Pull', pullWorkspace, options));
+        .option('-e, --env <env>', 'Select repositories with a configuration')
+        .option('--force', 'Discard local changes and clean untracked and ignored files before updating')
+        .action(options => runWorkspaceAction(pullWorkspace, { ...options, jobs: program.opts().jobs }));
 
     program.command('reset')
         .description('Restore each repository to its own current HEAD')
-        .option('-e, --env <env>', 'Use an environment configuration to select repositories')
+        .option('-e, --env <env>', 'Select repositories with a configuration')
         .requiredOption('--hard', 'Discard staged and unstaged changes to tracked files')
-        .action(options => runWorkspaceAction('Reset', resetWorkspace, options));
+        .action(options => runWorkspaceAction(resetWorkspace, options));
 
     program.command('status')
-        .description('Check git status for all repositories in the current workspace')
-        .option('-e, --env <env>', 'Specify environment to check against')
-        .option('--fetch', 'Fetch the upstream of each current branch and report incoming and outgoing commits')
-        .action((options) => {
-            let workspace = null;
-            if (options.env) {
-                const configResult = loadConfig(options.env);
-                if (!configResult) {
-                    console.error(`Error: Configuration for '${options.env}' not found.`);
-                    process.exit(1);
-                }
-                workspace = getResolvedWorkspace(configResult);
-                adjustWorkspaceRoot(workspace);
+        .description('Check Git status for all repositories in the workspace')
+        .option('-e, --env <env>', 'Check against an environment')
+        .option('--fetch', 'Fetch the upstream and report incoming and outgoing commits')
+        .option('--json', 'Write status as JSON')
+        .action(async options => {
+            const workspace = options.env === undefined ? null : workspaceFor(options.env);
+            if (!await statusWorkspace(workspace, process.cwd(), { ...options, jobs: program.opts().jobs })) {
+                process.exitCode = 1;
             }
-            if (!statusWorkspace(workspace, process.cwd(), options)) process.exitCode = 1;
+        });
+
+    program.command('snapshot [name]')
+        .description('Export exact local HEADs as a reusable environment (stdout or .codews/<name>.json)')
+        .option('-e, --env <env>', 'Select repositories with a configuration')
+        .option('-o, --output <file>', 'Create a new JSON file instead of printing to stdout')
+        .action(async (name, options) => {
+            const workspace = options.env === undefined ? null : workspaceFor(options.env);
+            const snapshot = await snapshotWorkspace(workspace, { name, jobs: program.opts().jobs });
+            writeSnapshot(snapshot, workspace?.workspaceRoot || process.cwd(), name, options.output);
+        });
+
+    program.command('diff <from> <to>')
+        .description('Compare resolved repository configurations')
+        .option('--json', 'Write differences as JSON')
+        .action((from, to, options) => {
+            const left = workspaceFor(from, false);
+            const right = workspaceFor(to, false);
+            resolveWorkspaceRepoEntries(left);
+            resolveWorkspaceRepoEntries(right);
+            const diff = diffWorkspaces(left, right, redact);
+            if (options.json) return console.log(JSON.stringify(diff, null, 2));
+            console.log(`${diff.from} -> ${diff.to}: ${diff.changes.length} differences`);
+            for (const change of diff.changes) {
+                console.log(`[${change.type.toUpperCase()}] ${change.name}`);
+                for (const [key, value] of Object.entries(change.fields)) {
+                    console.log(`  ${key}: ${value.before ?? '-'} -> ${value.after ?? '-'}`);
+                }
+            }
+        });
+
+    program.command('recover')
+        .description('Inspect recovery information for an interrupted switch')
+        .option('--root <path>', 'Workspace root', process.cwd())
+        .addOption(new Option('--apply', 'Restore verified existing repositories').conflicts('acknowledge'))
+        .option('--acknowledge', 'Clear the record after manual recovery without changing repositories')
+        .action(options => {
+            const result = recoverWorkspace(options.root, options);
+            console.log(JSON.stringify(result, null, 2));
+            if (result.ok === false) process.exitCode = 1;
         });
 
     program.command('list [namespace]')
-        .description('List all available environments in the current scope')
-        .action((namespace) => {
-            const configs = listConfigs();
-            const filteredConfigs = namespace 
-                ? configs.filter(c => c.name.startsWith(namespace + '/'))
-                : configs;
-
-            if (filteredConfigs.length === 0) {
-                console.log('No environments found. Check your .codews directories.');
-                return;
-            }
+        .description('List available environments in lookup order')
+        .action(namespace => {
+            const configs = listConfigs().filter(c => !namespace || c.name.startsWith(namespace + '/'));
+            if (!configs.length) return console.log('No environments found. Check your .codews directories.');
             console.log('Available environments:');
-            filteredConfigs.forEach(c => {
-                console.log(`  - ${c.name.padEnd(25)} [${c.scope}]  ${c.path}`);
-            });
+            configs.forEach(c => console.log(`  - ${c.name.padEnd(25)} [${c.scope}]  ${c.path}`));
         });
 
     program.command('show <env>')
         .description('Show the clone URL, target branch and path for each configured repository')
         .option('--detail', 'Include the local HEAD and any configured commit pin')
-        .action((env, options) => {
-            const configResult = loadConfig(env);
-            if (!configResult) {
-                console.error(`Error: Configuration for '${env}' not found.`);
-                process.exit(1);
-            }
-            const workspace = getResolvedWorkspace(configResult);
-            adjustWorkspaceRoot(workspace);
+        .action(async (env, options) => {
+            const workspace = workspaceFor(env);
+            const localHeads = options.detail ? await getWorkspaceLocalHeads(workspace, program.opts().jobs) : null;
             console.log(`Environment: ${workspace.name}`);
             console.log(`Root: ${workspace.workspaceRoot}`);
             console.log('\nRepositories:');
-            const localHeads = options.detail ? getWorkspaceLocalHeads(workspace) : null;
             for (const [repoName, config] of Object.entries(workspace.repos)) {
                 console.log(`  ${repoName}`);
-                // Shared clone lists should omit credentials embedded in HTTP URLs.
-                const url = config.url && config.url.replace(/^(https?:\/\/)[^/?#]*@/i, '$1');
-                console.log(`    URL:        ${url || '(not configured)'}`);
+                console.log(`    URL:        ${config.url ? redact(config.url) : '(not configured)'}`);
                 console.log(`    Branch:     ${config.branch || '(not configured)'}`);
                 console.log(`    Path:       ${config.path || repoName}`);
                 if (localHeads) {
@@ -177,7 +175,18 @@ function run(argv) {
             }
         });
 
-    program.parse(argv);
+    try {
+        await program.parseAsync(argv);
+    } catch (err) {
+        const message = redact(err.message);
+        if (argv.includes('--json')) console.log(JSON.stringify({ ok: false, error: message }));
+        else console.error(`${argv.includes('switch') ? 'Switch' : 'Command'} failed: ${message}`);
+        if (err.recoveryReport) {
+            console.error('Switch recovery report:');
+            console.error(JSON.stringify(err.recoveryReport, null, 2));
+        }
+        process.exitCode = 1;
+    }
 }
 
 module.exports = { run };
