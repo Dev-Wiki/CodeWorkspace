@@ -4,7 +4,7 @@ const {
     runGitCommand, redact, getBranchUpstream, fetchUpstreamComparison, resolveCommit, revision, defaultRemote
 } = require('./command');
 const {
-    readWorktree, validateRepositoryRoot, resolveWorkspaceRepoEntries, selectRepositories, switchEntries,
+    readWorktree, readSelectedWorktree, validateRepositoryRoot, resolveWorkspaceRepoEntries, selectRepositories, switchEntries,
     validateWorkspaceRepositories, validateChildPathOwnership, verifyNoGitOperation, cleanArguments
 } = require('./repository');
 const { inspectRepositories } = require('./parallel');
@@ -29,10 +29,10 @@ function formatUpstream(upstream) {
 }
 
 function repositoryStatus(entry, { fetch }) {
-    const { repoPath, config, childPaths } = entry;
+    const { repoPath, config } = entry;
     if (!fs.existsSync(repoPath)) return { missing: true, matches: false };
     validateRepositoryRoot(entry);
-    const { branch, head, dirtyStatus } = readWorktree(repoPath, childPaths);
+    const { branch, head, dirtyStatus } = readSelectedWorktree(entry);
     const result = { branch: branch || null, head: head || null, dirty: Boolean(dirtyStatus), matches: null };
     try {
         if (config) {
@@ -109,9 +109,9 @@ function getWorkspaceLocalHeads(workspace, jobs) {
 }
 
 function snapshotEntry(entry) {
-    const { repoPath, childPaths, config } = entry;
+    const { repoPath, config } = entry;
     validateRepositoryRoot(entry);
-    const state = readWorktree(repoPath, childPaths);
+    const state = readSelectedWorktree(entry);
     if (!state.head) throw new Error('Cannot snapshot an unborn HEAD.');
     const remotes = runGitCommand(['remote'], repoPath).split('\n').filter(Boolean);
     const upstream = state.branch && getBranchUpstream(repoPath, state.branch);

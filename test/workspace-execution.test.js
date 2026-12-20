@@ -11,6 +11,86 @@ function instrument(f, source) {
     f.env.NODE_OPTIONS = '--require=' + JSON.stringify(preload);
 }
 
+test('automatic discovery prunes cache and dependency directories but keeps other deep repositories', t => {
+    const f = fixture(t);
+    const app = f.init('App');
+    const skipped = ['.cache/agent-build/sdk', 'packages/node_modules/lib', 'oh_modules/pkg'];
+    for (const name of skipped) f.init(name, app);
+    const normal = ['common/resources/rawfile/h5page', 'node_modules-backup/lib'];
+    for (const name of normal) f.init(name, app);
+    instrument(f, `
+        const fs = require('fs');
+        const read = fs.readdirSync;
+        fs.readdirSync = function(dir, options) {
+            if (['.cache', 'node_modules', 'oh_modules'].includes(require('path').basename(dir))) {
+                throw new Error('Unexpected scan: ' + dir);
+            }
+            return read(dir, options);
+        };
+    `);
+    const status = JSON.parse(f.ok(f.workspace, 'status', '--json'));
+    assert.deepEqual(status.repositories.map(repo => repo.path), ['App', ...normal.map(p => path.join('App', p))]);
+    assert.ok(status.repositories.every(repo => !repo.dirty));
+    const snapshot = JSON.parse(f.ok(f.workspace, 'snapshot'));
+    assert.deepEqual(Object.values(snapshot.repos).map(repo => repo.path), ['App', ...normal.map(p => 'App/' + p)]);
+    assert.match(f.ok(f.workspace, 'reset', '--hard'), /3 succeeded, 0 failed/);
+    f.config('deps', { Lib: { path: 'App/packages/node_modules/lib', branch: 'main' } });
+    const selected = JSON.parse(f.ok(f.workspace, 'status', '--json', '-e', 'deps'));
+    assert.deepEqual(selected.repositories.map(repo => repo.name), ['Lib']);
+});
+
+test('reset protects skipped repositories and can select one by environment', t => {
+    const f = fixture(t);
+    const app = f.init('App');
+    const cached = f.init('.cache/agent-build/sdk', app);
+    const file = path.join(cached, 'tracked.txt');
+    fs.writeFileSync(file, 'keep');
+    fs.writeFileSync(path.join(app, 'tracked.txt'), 'changed');
+    assert.match(f.ok(app, 'reset', '--hard'), /1 succeeded, 0 failed/);
+    assert.equal(fs.readFileSync(path.join(app, 'tracked.txt'), 'utf8'), 'original');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+    f.config('cache', { SDK: { path: 'App/.cache/agent-build/sdk' } });
+    assert.match(f.ok(f.workspace, 'reset', '--hard', '-e', 'cache'), /\[RESET\] SDK/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+});
+
+test('files tracked by the parent in a skipped directory remain visible and resettable', t => {
+    const f = fixture(t);
+    const app = f.init('App');
+    const cached = f.init('.cache/sdk', app);
+    const manifest = path.join(app, '.cache', 'manifest');
+    fs.writeFileSync(manifest, 'original');
+    f.git(app, 'add', '-f', '.cache/manifest');
+    f.git(app, 'commit', '-m', 'track cache manifest');
+    fs.writeFileSync(manifest, 'modified');
+    const file = path.join(cached, 'tracked.txt');
+    fs.writeFileSync(file, 'keep');
+    const status = JSON.parse(f.ok(app, 'status', '--json'));
+    assert.deepEqual(status.repositories.map(repo => repo.dirty), [true]);
+    assert.match(f.ok(app, 'reset', '--hard'), /1 succeeded, 0 failed/);
+    assert.equal(fs.readFileSync(manifest, 'utf8'), 'original');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+});
+
+test('reset refuses to overwrite a skipped repository with files tracked by its parent', t => {
+    const f = fixture(t);
+    const app = f.init('App');
+    const target = path.join(app, 'oh_modules', 'lib');
+    fs.mkdirSync(path.dirname(target));
+    fs.writeFileSync(target, 'parent file');
+    f.git(app, 'add', '-f', 'oh_modules/lib');
+    f.git(app, 'commit', '-m', 'track dependency path');
+    fs.unlinkSync(target);
+    f.init('oh_modules/lib', app);
+    const file = path.join(target, 'tracked.txt');
+    fs.writeFileSync(file, 'keep');
+    const result = f.run(app, 'reset', '--hard');
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /tracked path conflict/);
+    assert.match(result.stdout, /0 succeeded, 1 failed/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+});
+
 test('--jobs limits simultaneous Git inspections and keeps a single status read per repository', t => {
     const f = fixture(t);
     for (const name of ['A', 'B', 'C', 'D']) f.init(name);

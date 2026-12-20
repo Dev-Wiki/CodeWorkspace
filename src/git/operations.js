@@ -1,7 +1,7 @@
 const fs = require('fs');
 const { runGitCommand, getBranchUpstream, fetchUpstreamComparison, fastForward } = require('./command');
 const {
-    selectRepositories, verifyNoGitOperation, validateChildPathOwnership, readWorktree,
+    selectRepositories, verifyNoGitOperation, validateChildPathOwnership, readSelectedWorktree,
     verifyPath, validateRepositoryRoot, forceCleanRepository, hardResetRepository
 } = require('./repository');
 const { inspectRepositories } = require('./parallel');
@@ -14,10 +14,10 @@ function checkRepository(entry) {
 }
 
 function preparePull(entry, { force }) {
-    const { repoPath, childPaths } = entry;
+    const { repoPath } = entry;
     checkRepository(entry);
     verifyNoGitOperation(repoPath);
-    const { branch, head, dirtyStatus } = readWorktree(repoPath, childPaths);
+    const { branch, head, dirtyStatus } = readSelectedWorktree(entry);
     if (!branch) throw new Error('HEAD is detached. Check out a branch before pulling.');
     if (!head) throw new Error('Repository has no commit.');
     const tracking = getBranchUpstream(repoPath, branch);
@@ -39,7 +39,7 @@ function pullRepository(entry, { head, branch, upstream, target, ahead, behind }
     console.log(`[PULL] ${repoName} (${branch}) <- ${upstream}`);
     // A fetch, sibling operation, or external process can change state after inspection.
     checkRepository(entry);
-    const current = readWorktree(repoPath, entry.childPaths);
+    const current = readSelectedWorktree(entry);
     if (current.branch !== branch || current.head !== head || (!force && current.dirtyStatus)) {
         throw new Error('The worktree or HEAD changed during fetch. Retry the pull.');
     }
@@ -57,7 +57,7 @@ function pullRepository(entry, { head, branch, upstream, target, ahead, behind }
 }
 
 function runWorkspaceOperation(workspace, options, operation, runRepository) {
-    const { root, entries, errors } = selectRepositories(workspace, process.cwd(), true);
+    const { root, entries, errors } = selectRepositories(workspace, process.cwd(), true, options.force);
     for (const error of errors) console.error('[ERROR] ' + error.error);
     if (!entries.length) throw new Error(`No repositories selected in ${root}.`);
     const scope = options.env ? `${root} (environment: ${options.env})` : root;

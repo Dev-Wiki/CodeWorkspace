@@ -64,6 +64,55 @@ test('pull discovers multiple repositories and fast-forwards their current upstr
     assert.equal(fs.existsSync(path.join(scope.workspace, '.codews')), false);
 });
 
+test('pull skips detached build worktrees without blocking their parent or cleaning their edits', (t) => {
+    const scope = fixture(t);
+    const parent = cloneRepository(scope, '', 'main');
+    const cached = path.join(parent.repo, '.cache', 'agent-build', 'native632884', 'cpp-sdk');
+    git(parent.repo, 'worktree', 'add', '--detach', cached, 'HEAD');
+    const file = path.join(cached, 'tracked.txt');
+    fs.writeFileSync(file, 'keep local work');
+    const scratch = path.join(parent.repo, '.cache', 'scratch');
+
+    for (const args of [[], ['--force']]) {
+        if (args.length) fs.writeFileSync(scratch, 'remove');
+        const result = pull(scope.workspace, ...args);
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /1 succeeded, 0 failed/);
+        assert.doesNotMatch(result.stdout + result.stderr, /cpp-sdk|HEAD is detached/);
+        assert.equal(git(parent.repo, 'rev-parse', 'HEAD'), parent.latest);
+        assert.equal(git(cached, 'rev-parse', 'HEAD'), parent.initial);
+        assert.equal(fs.readFileSync(file, 'utf8'), 'keep local work');
+    }
+    assert.equal(fs.existsSync(scratch), false);
+});
+
+test('pull protects a skipped dependency from the parent upstream and allows explicit selection', (t) => {
+    const scope = fixture(t);
+    const parent = cloneRepository(scope, '', 'main');
+    const child = cloneRepository(scope, 'node_modules/lib', 'main');
+    const conflict = 'node_modules/lib/tracked.txt';
+    fs.mkdirSync(path.dirname(path.join(parent.source, conflict)), { recursive: true });
+    fs.writeFileSync(path.join(parent.source, conflict), 'upstream file');
+    git(parent.source, 'add', '-f', conflict);
+    git(parent.source, '-c', 'user.name=CodeWS Tests', '-c', 'user.email=codews@example.invalid',
+        'commit', '-m', 'overlap with dependency');
+
+    const blocked = pull(scope.workspace);
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /tracked path conflict/);
+    assert.match(blocked.stdout, /0 succeeded, 1 failed/);
+    assert.equal(git(parent.repo, 'rev-parse', 'HEAD'), parent.initial);
+    assert.equal(git(child.repo, 'rev-parse', 'HEAD'), child.initial);
+
+    fs.mkdirSync(path.join(scope.workspace, '.codews'));
+    fs.writeFileSync(path.join(scope.workspace, '.codews', 'deps.json'),
+        JSON.stringify({ repos: { Lib: { path: 'node_modules/lib' } } }));
+    const selected = pull(scope.workspace, '-e', 'deps');
+    assert.equal(selected.status, 0, selected.stderr);
+    assert.equal(git(child.repo, 'rev-parse', 'HEAD'), child.latest);
+    assert.equal(git(parent.repo, 'rev-parse', 'HEAD'), parent.initial);
+});
+
 test('pull updates clean siblings when another repo is dirty or invalid', (t) => {
     const scope = fixture(t);
     const clean = cloneRepository(scope, 'clean', 'main');

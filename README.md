@@ -60,7 +60,7 @@ codews show <env_name>
 # 附上本机实际检出的分支、短 SHA、提交日期和标题
 codews show <env_name> --detail
 
-# 递归检查当前目录下所有 Git 仓库的脏状态与当前分支（包含深层嵌套仓库）
+# 递归检查自动发现的 Git 仓库的脏状态与当前分支（包含深层嵌套仓库）
 codews status
 
 # 检查当前目录是否严格符合某个环境配置（跨分支校验、缺漏校验、Hash比对）
@@ -74,6 +74,14 @@ codews status -e <env_name> --json --jobs 4
 ```
 
 全局选项 `-j, --jobs <n>` 控制并行检查和 fetch 的上限，可放在子命令前后。默认 4，范围 1 到 32，设为 1 即串行。适用于 `status`、`show --detail`、`snapshot`、`pull` 与 `switch` 的并行阶段。共享 Git 引用的 worktree 按组获取更新。工作树写入、Hook 和回滚仍顺序执行。
+
+### 自动发现仓库的范围
+
+`pull`、`reset --hard`、`status` 和 `snapshot` 省略 `-e` 时，从当前目录递归查找仓库。扫描会跳过任意层级的 `.git`、`.codews`、`.cache`、`node_modules` 和 `oh_modules` 子目录。目录名按完整名称匹配，`node_modules-backup` 等其他目录仍会扫描。其他路径是否被 `.gitignore` 忽略不影响仓库发现。
+
+需要操作缓存或依赖目录中的仓库时，在环境配置中写明它的 `path`，再用 `-e <env_name>` 选择该环境。比如配置了 `"path": "node_modules/lib"` 的 `deps` 环境可用 `codews pull -e deps` 更新。
+
+跳过仓库发现只影响目标列表。父仓库仍会检查自身的文件改动。写入可能与嵌套仓库冲突时，工具会检查相关目录以防覆盖。**`pull --force` 仍会清理缓存和依赖目录中属于父仓库的未跟踪及忽略文件**，同时保留未选中的独立嵌套仓库。
 
 ### 先检查，再切换
 

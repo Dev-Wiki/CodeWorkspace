@@ -2,6 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const { runGitCommand } = require('./command');
 
+const discoveryExclusions = new Set(['.cache', 'node_modules', 'oh_modules']);
+
 function adjustWorkspaceRoot(workspace) {
     if (workspace.scope !== 'Global') return;
     let toplevel;
@@ -37,11 +39,13 @@ function findGitParent(dir) {
     return true;
 }
 
-function readWorktree(repoPath, childPaths = [], preserveWorkspaceConfig = true) {
+function readWorktree(repoPath, childPaths = [], preserveWorkspaceConfig = true, expandUntracked = false) {
     // NUL-delimited porcelain avoids quoted paths, even with whitespace or non-ASCII names.
     const args = ['status', '--porcelain=v2', '-z', '--branch', '--no-ahead-behind'];
+    // Otherwise Git can collapse an untracked nested worktree to e.g. "? .cache/".
+    if (childPaths.length || expandUntracked) args.push('--untracked-files=all');
     if (childPaths.length > 0) {
-        args.push('--untracked-files=all', '--', '.',
+        args.push('--', '.',
             ...childPaths.map(child => `:(exclude,literal)${child}`));
     }
     const records = runGitCommand(args, repoPath, { offline: true }).split('\0');
@@ -82,6 +86,10 @@ function readWorktree(repoPath, childPaths = [], preserveWorkspaceConfig = true)
     };
 }
 
+function readSelectedWorktree({ repoPath, childPaths, skippedPaths }) {
+    return readWorktree(repoPath, childPaths, true, skippedPaths?.length);
+}
+
 function getRealDirtyStatus(repoPath, childPaths, preserveWorkspaceConfig) {
     return readWorktree(repoPath, childPaths, preserveWorkspaceConfig).dirtyStatus;
 }
@@ -107,10 +115,10 @@ function canonicalizePotentialPath(targetPath) {
     return path.resolve(fs.realpathSync(existingPath), ...missingSegments);
 }
 
-function assignChildPaths(entries, paths = entries.map(entry => entry.repoPath)) {
+function assignChildPaths(entries, paths = entries.map(entry => entry.repoPath), field = 'childPaths') {
     const byPath = new Map();
     for (const entry of entries) {
-        entry.childPaths = [];
+        entry[field] = [];
         byPath.set(entry.repoPath, entry);
     }
     for (const child of new Set(paths)) {
@@ -118,7 +126,7 @@ function assignChildPaths(entries, paths = entries.map(entry => entry.repoPath))
         while (path.dirname(current) !== current) {
             current = path.dirname(current);
             const parent = byPath.get(current);
-            if (parent) parent.childPaths.push(path.relative(current, child).split(path.sep).join('/'));
+            if (parent) parent[field].push(path.relative(current, child).split(path.sep).join('/'));
         }
     }
 }
@@ -171,37 +179,58 @@ function validateRepositoryRoot({ repoName, repoPath }) {
     }
 }
 
-function validateChildPathOwnership({ repoName, repoPath, childPaths }, revision = 'HEAD') {
-    if (childPaths.length === 0) return;
+function validateChildPathOwnership({ repoName, repoPath, childPaths, skippedPaths = [] }, revision = 'HEAD') {
+    const paths = [...childPaths, ...skippedPaths];
+    if (!paths.length) return;
     // Check both the committed tree and the index: reset --hard restores HEAD,
     // including paths staged for deletion, and can overwrite a nested repository.
-    const ancestors = [...new Set(childPaths.flatMap(child => {
+    const ancestors = [...new Set(paths.flatMap(child => {
         const parts = child.split('/');
         return parts.slice(0, -1).map((part, index) => parts.slice(0, index + 1).join('/'));
     }))];
     // A tree at the child path already proves overlap. Avoid recursive full-tree
     // output (and its subprocess buffer limit) for unrelated parent files.
     const records = [
-        ...[...childPaths, ...ancestors].map(targetPath => runGitCommand([
+        ...[...paths, ...ancestors].map(targetPath => runGitCommand([
             'ls-tree', '-z', '--full-tree', revision, '--', targetPath
         ], repoPath)),
         runGitCommand(['ls-files', '--stage', '-z', '--',
-            ...childPaths.map(child => `:(literal)${child}`)], repoPath),
+            ...paths.map(child => `:(literal)${child}`)], repoPath),
         ...ancestors.map(ancestor => runGitCommand(['ls-files', '--stage', '-z', '--',
             `:(literal)${ancestor}`, `:(exclude,literal)${ancestor}/`], repoPath))
     ];
+    const overlaps = new Set();
     for (const record of records.flatMap(output => output.split('\0').filter(Boolean))) {
         const tab = record.indexOf('\t');
         const trackedPath = record.slice(tab + 1);
         // A gitlink represents a submodule, not files owned by the parent.
         if (record.startsWith('160000 ')) continue;
-        const conflict = childPaths.find(child => trackedPath === child
+        const overlapsPath = child => trackedPath === child
             || trackedPath.startsWith(`${child}/`)
-            || (!record.startsWith('040000 ') && child.startsWith(`${trackedPath}/`)));
+            || (!record.startsWith('040000 ') && child.startsWith(`${trackedPath}/`));
+        const conflict = childPaths.find(overlapsPath);
         if (conflict) {
             throw new Error(`Repository ${JSON.stringify(repoName)} has a tracked path conflict: `
                 + `${JSON.stringify(trackedPath)} overlaps configured child ${JSON.stringify(conflict)}.`);
         }
+        for (const dir of skippedPaths) {
+            if (overlapsPath(dir)) overlaps.add(dir);
+        }
+    }
+    // A parent may legitimately track files in a dependency directory. Only
+    // inspect that subtree for real nested worktrees when a write could overlap.
+    if (overlaps.size) {
+        const nested = [];
+        const errors = [];
+        for (const dir of overlaps) {
+            const directory = path.join(repoPath, dir);
+            verifyPath(directory);
+            findGitRepositories(directory, nested, errors);
+        }
+        if (errors.length) throw new Error(errors.map(item => item.error).join('\n'));
+        const parent = { repoName, repoPath };
+        assignChildPaths([parent], nested);
+        validateChildPathOwnership(parent, revision);
     }
 }
 
@@ -226,7 +255,7 @@ function verifyNoGitOperation(repoPath) {
     }
 }
 
-function findGitRepositories(rootPath, repositories, errors) {
+function findGitRepositories(rootPath, repositories, errors, skipped) {
     const pending = [rootPath];
     while (pending.length) {
         const directory = pending.pop();
@@ -240,21 +269,36 @@ function findGitRepositories(rootPath, repositories, errors) {
         if (children.some(child => child.name === '.git')) repositories.push(directory);
         for (const child of children.reverse()) {
             if (child.isDirectory() && child.name !== '.git' && child.name !== '.codews') {
-                pending.push(path.join(directory, child.name));
+                const name = process.platform === 'win32' ? child.name.toLowerCase() : child.name;
+                const childPath = path.join(directory, child.name);
+                if (skipped && discoveryExclusions.has(name)) skipped.push(childPath);
+                else pending.push(childPath);
             }
         }
     }
 }
 
-function selectRepositories(workspace, currentDir = process.cwd(), scanNested = false) {
+function selectRepositories(workspace, currentDir = process.cwd(), scanNested = false, force = false) {
     const root = fs.realpathSync(workspace ? workspace.workspaceRoot : currentDir);
     const entries = workspace ? resolveWorkspaceRepoEntries(workspace) : [];
     const discovered = [];
     const errors = [];
     if (!workspace) {
-        findGitRepositories(root, discovered, errors);
+        const skipped = [];
+        findGitRepositories(root, discovered, errors, skipped);
         for (const repoPath of discovered) {
             entries.push({ repoPath, repoName: path.relative(root, repoPath) || path.basename(root) });
+        }
+        if (skipped.length) {
+            assignChildPaths(entries, skipped, 'skippedPaths');
+            if (force) {
+                // Clean ordinary files as before, but exclude nested worktrees
+                // from the parent clean without adding them as operation targets.
+                const protectedDirs = new Set(entries.flatMap(entry =>
+                    entry.skippedPaths.map(dir => path.join(entry.repoPath, dir))));
+                for (const dir of protectedDirs) findGitRepositories(dir, discovered, errors);
+                for (const entry of entries) entry.skippedPaths = [];
+            }
         }
     } else if (scanNested) {
         // Only scan selected subtrees. Unselected repositories below them still
@@ -332,7 +376,7 @@ function forceCleanRepository({ repoName, repoPath, childPaths }) {
 }
 
 module.exports = {
-    adjustWorkspaceRoot, getRealDirtyStatus, readWorktree, resolveWorkspaceRepoEntries,
+    adjustWorkspaceRoot, getRealDirtyStatus, readWorktree, readSelectedWorktree, resolveWorkspaceRepoEntries,
     validateRepositoryRoot, validateChildPathOwnership, validateWorkspaceRepositories,
     verifyPath, verifyNoGitOperation, selectRepositories, switchEntries, hardResetRepository,
     cleanArguments, forceCleanRepository, isOutside
